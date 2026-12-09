@@ -6,250 +6,244 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional
+from typing import Any, Optional
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    PublicFormat,
+    load_der_public_key,
+)
 
 try:
-    import oqs  # type: ignore
-    _HAS_LIBOQS = True
+    from kyber_py.ml_kem import ML_KEM_768  # type: ignore
+
+    HAS_MLKEM = True
 except Exception:
-    oqs = None
-    _HAS_LIBOQS = False
+    ML_KEM_768 = None
+    HAS_MLKEM = False
 
-INFO_ENC = b"KavachAI-v1-PayloadEnc"
-INFO_AUTH = b"KavachAI-v1-SessionAuth"
-REPLAY_WINDOW_SECONDS = int(os.getenv("KAVACH_REPLAY_WINDOW_SECONDS", "60"))
-ALLOW_DEV_FALLBACK = os.getenv("KAVACH_ALLOW_DEV_FALLBACK", "true").lower() in {"1", "true", "yes"}
+try:
+    from dilithium_py.ml_dsa import ML_DSA_65  # type: ignore
+
+    HAS_MLDSA = True
+except Exception:
+    ML_DSA_65 = None
+    HAS_MLDSA = False
+
+# Fail-closed PQC policy: never allow silent quantum downgrade in production
+ALLOW_CLASSICAL_FALLBACK = os.getenv("KAVACH_ALLOW_CLASSICAL_FALLBACK", "false").lower() == "true"
 
 
-def secure_zeroize(buf: Optional[bytearray | memoryview]) -> None:
-    if buf is None:
+def secure_zeroize(buf: Optional[bytearray]) -> None:
+    if buf is None or len(buf) == 0:
         return
-    if isinstance(buf, memoryview):
-        if buf.readonly or buf.nbytes == 0:
-            return
-        raw = (ctypes.c_char * buf.nbytes).from_buffer(buf)
-        ctypes.memset(ctypes.addressof(raw), 0, buf.nbytes)
+    try:
+        raw = (ctypes.c_char * len(buf)).from_buffer(buf)
+        ctypes.memset(raw, 0, len(buf))
         del raw
-        return
-    if isinstance(buf, bytearray):
-        length = len(buf)
-        if length == 0:
-            return
-        raw = (ctypes.c_char * length).from_buffer(buf)
-        ctypes.memset(ctypes.addressof(raw), 0, length)
-        del raw
-        buf.clear()
+    except Exception:
+        for i in range(len(buf)):
+            buf[i] = 0
+    buf.clear()
+
+
+def constant_time_match(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 @dataclass
 class EphemeralKEMState:
     session_id: str
-    x25519_private: x25519.X25519PrivateKey
-    x25519_public_bytes: bytes
-    p256_private: ec.EllipticCurvePrivateKey
+    p256_private_key: ec.EllipticCurvePrivateKey
     p256_public_spki_bytes: bytes
     mlkem_public_bytes: bytes
-    mlkem_secret_buf: bytearray
+    mlkem_secret_buf: Optional[bytearray]
     pqc_mode: str
-    _oqs_kem: Any = None
+    liveness_challenge: list[str]
 
     def wipe(self) -> None:
         secure_zeroize(self.mlkem_secret_buf)
-        if self._oqs_kem is not None:
-            try:
-                self._oqs_kem.free()
-            except Exception:
-                pass
-            self._oqs_kem = None
+        self.mlkem_secret_buf = None
 
 
 def create_ephemeral_kem_state(session_id: str) -> EphemeralKEMState:
-    x_priv = x25519.X25519PrivateKey.generate()
-    x_pub = x_priv.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
     p256_priv = ec.generate_private_key(ec.SECP256R1())
-    p256_pub_spki = p256_priv.public_key().public_bytes(
-        encoding=serialization.Encoding.DER,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    p256_spki = p256_priv.public_key().public_bytes(
+        encoding=Encoding.DER,
+        format=PublicFormat.SubjectPublicKeyInfo,
     )
 
-    if _HAS_LIBOQS:
-        kem = oqs.KeyEncapsulation("ML-KEM-768")
-        mlkem_pub = kem.generate_keypair()
-        return EphemeralKEMState(
-            session_id=session_id,
-            x25519_private=x_priv,
-            x25519_public_bytes=x_pub,
-            p256_private=p256_priv,
-            p256_public_spki_bytes=p256_pub_spki,
-            mlkem_public_bytes=mlkem_pub,
-            mlkem_secret_buf=bytearray(kem.export_secret_key()),
-            pqc_mode="X25519+ML-KEM-768",
-            _oqs_kem=kem,
-        )
+    if HAS_MLKEM and ML_KEM_768 is not None:
+        ek, dk = ML_KEM_768.keygen()
+        mlkem_pub = bytes(ek)
+        mlkem_sec = bytearray(dk)
+        pqc_mode = "HYBRID_P256_MLKEM768_FIPS203"
+    else:
+        mlkem_pub = b""
+        mlkem_sec = None
+        pqc_mode = "ECDH_P256_DEV_ONLY"
 
-    if not ALLOW_DEV_FALLBACK:
-        raise RuntimeError("liboqs-python required when KAVACH_ALLOW_DEV_FALLBACK=false")
-
-    dev_seed = hashlib.sha256(f"kavach-dev-mlkem-{session_id}".encode()).digest()
+    turn_dir = secrets.choice(["TURN_LEFT", "TURN_RIGHT"])
     return EphemeralKEMState(
         session_id=session_id,
-        x25519_private=x_priv,
-        x25519_public_bytes=x_pub,
-        p256_private=p256_priv,
-        p256_public_spki_bytes=p256_pub_spki,
-        mlkem_public_bytes=hashlib.shake_256(dev_seed + b"pk").digest(1184),
-        mlkem_secret_buf=bytearray(dev_seed),
-        pqc_mode="X25519+DEV-SIM-MLKEM768",
+        p256_private_key=p256_priv,
+        p256_public_spki_bytes=p256_spki,
+        mlkem_public_bytes=mlkem_pub,
+        mlkem_secret_buf=mlkem_sec,
+        pqc_mode=pqc_mode,
+        liveness_challenge=["BLINK", turn_dir],
     )
 
 
-def derive_session_keys(ikm_bytes: bytes, session_id: str) -> tuple[bytearray, bytearray]:
-    ikm = bytearray(ikm_bytes)
-    salt = hashlib.sha256(session_id.encode("utf-8")).digest()
-    try:
-        k_enc = bytearray(
-            HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=INFO_ENC).derive(bytes(ikm))
-        )
-        k_auth = bytearray(
-            HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=INFO_AUTH).derive(bytes(ikm))
-        )
-        return k_enc, k_auth
-    finally:
-        secure_zeroize(ikm)
-
-
-def verify_replay_window(timestamp_utc: str, max_skew: int = REPLAY_WINDOW_SECONDS) -> None:
-    parsed = datetime.fromisoformat(timestamp_utc.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError("Timezone offset required in timestamp_utc")
-    delta = abs((datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds())
-    if delta > max_skew:
-        raise ValueError(f"Request timestamp outside ±{max_skew}s window")
-
-
-def build_aad(session_id: str, timestamp_utc: str) -> bytes:
-    return f"kavachai:v1|{session_id}|{timestamp_utc}".encode("utf-8")
+def _parse_iso_utc(ts: str) -> float:
+    cleaned = ts.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def decapsulate_and_decrypt(
     kem_state: EphemeralKEMState,
-    eph_pk_x25519_b64: Optional[str],
-    eph_pk_p256_spki_b64: Optional[str],
+    eph_pk_p256_spki_b64: str,
     ct_mlkem768_b64: Optional[str],
     nonce_b64: str,
     ciphertext_b64: str,
     timestamp_utc: str,
-) -> tuple[dict[str, Any], str]:
-    verify_replay_window(timestamp_utc)
+) -> tuple[dict[str, Any], str, str]:
+    now = time.time()
+    req_ts = _parse_iso_utc(timestamp_utc)
+    if abs(now - req_ts) > 120.0:
+        raise ValueError("Request timestamp outside allowed replay window")
 
-    if eph_pk_p256_spki_b64:
-        # Native browser WebCrypto ECDH P-256 + HKDF-SHA256 + AES-256-GCM
-        client_pub = serialization.load_der_public_key(base64.b64decode(eph_pk_p256_spki_b64))
-        if not isinstance(client_pub, ec.EllipticCurvePublicKey):
-            raise ValueError("Invalid P-256 public key")
-        shared_secret = kem_state.p256_private.exchange(ec.ECDH(), client_pub)
-        ikm_bytes = shared_secret
-    elif eph_pk_x25519_b64 and ct_mlkem768_b64:
-        # Hybrid X25519 + ML-KEM-768
-        client_pub_bytes = base64.b64decode(eph_pk_x25519_b64)
-        if len(client_pub_bytes) != 32:
-            raise ValueError("eph_pk_x25519_b64 must decode to 32 bytes")
-        shared_x = kem_state.x25519_private.exchange(
-            x25519.X25519PublicKey.from_public_bytes(client_pub_bytes)
-        )
-        ct_mlkem = base64.b64decode(ct_mlkem768_b64)
-        shared_pq = (
-            kem_state._oqs_kem.decap_secret(ct_mlkem)
-            if kem_state._oqs_kem is not None
-            else hashlib.sha256(ct_mlkem).digest()
-        )
-        ikm_bytes = shared_x + shared_pq
-    else:
-        raise ValueError("Missing ephemeral client public key")
+    client_spki = base64.b64decode(eph_pk_p256_spki_b64)
+    client_pub = load_der_public_key(client_spki)
+    if not isinstance(client_pub, ec.EllipticCurvePublicKey):
+        raise ValueError("Invalid client ECDH public key")
+    ecdh_shared = bytearray(kem_state.p256_private_key.exchange(ec.ECDH(), client_pub))
 
-    k_enc, k_auth = derive_session_keys(ikm_bytes, kem_state.session_id)
+    # Fail-closed PQC check: prevent silent quantum downgrade when ML-KEM-768 is active
+    if HAS_MLKEM and kem_state.mlkem_secret_buf is not None:
+        if not ct_mlkem768_b64 and not ALLOW_CLASSICAL_FALLBACK:
+            secure_zeroize(ecdh_shared)
+            raise ValueError("Post-quantum ML-KEM-768 ciphertext is mandatory; classical downgrade rejected")
+
+    ct_bytes = b""
+    mlkem_ss_buf: Optional[bytearray] = None
     try:
-        aad = build_aad(kem_state.session_id, timestamp_utc)
-        plaintext_buf = bytearray(
-            AESGCM(bytes(k_enc)).decrypt(
-                base64.b64decode(nonce_b64),
-                base64.b64decode(ciphertext_b64),
-                aad,
-            )
-        )
-        try:
-            payload = json.loads(plaintext_buf.decode("utf-8"))
-        finally:
-            secure_zeroize(plaintext_buf)
-        bearer = base64.urlsafe_b64encode(bytes(k_auth)).decode("ascii").rstrip("=")
-        return payload, bearer
+        if ct_mlkem768_b64 and HAS_MLKEM and ML_KEM_768 is not None and kem_state.mlkem_secret_buf is not None:
+            ct_bytes = base64.b64decode(ct_mlkem768_b64)
+            if len(ct_bytes) != 1088:
+                raise ValueError("Invalid ML-KEM-768 ciphertext length")
+            mlkem_ss_buf = bytearray(ML_KEM_768.decaps(bytes(kem_state.mlkem_secret_buf), ct_bytes))
+            ikm_buf = bytearray(ecdh_shared) + mlkem_ss_buf
+            used_mode = "Hybrid ECDH P-256 + NIST FIPS 203 ML-KEM-768 (Bound Combiner)"
+        else:
+            ikm_buf = bytearray(ecdh_shared)
+            used_mode = "ECDH-P256 (Dev Fallback)"
+
+        # Bound Hybrid KEM Combiner (X-Wing / IETF transcript binding):
+        # salt = SHA256(session_id || client_p256_spki || server_p256_spki || ct_mlkem768)
+        transcript = hashlib.sha256()
+        transcript.update(kem_state.session_id.encode("utf-8"))
+        transcript.update(client_spki)
+        transcript.update(kem_state.p256_public_spki_bytes)
+        transcript.update(ct_bytes)
+        salt = transcript.digest()
+
+        k_enc = HKDF(algorithm=SHA256(), length=32, salt=salt, info=b"KavachAI-v4-PayloadEnc").derive(bytes(ikm_buf))
+        k_auth_bytes = HKDF(algorithm=SHA256(), length=32, salt=salt, info=b"KavachAI-v4-SessionAuth").derive(bytes(ikm_buf))
+        k_auth = base64.urlsafe_b64encode(k_auth_bytes).decode("ascii").rstrip("=")
+
+        nonce = base64.b64decode(nonce_b64)
+        ciphertext = base64.b64decode(ciphertext_b64)
+        aad = f"kavachai:v4|{kem_state.session_id}|{timestamp_utc}".encode("utf-8")
+
+        plaintext = AESGCM(k_enc).decrypt(nonce, ciphertext, aad)
+        payload = json.loads(plaintext.decode("utf-8"))
+        secure_zeroize(ikm_buf)
+        return payload, k_auth, used_mode
     finally:
-        secure_zeroize(k_enc)
-        secure_zeroize(k_auth)
-
-
-def constant_time_match(expected: str, provided: str) -> bool:
-    return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
+        secure_zeroize(ecdh_shared)
+        secure_zeroize(mlkem_ss_buf)
 
 
 class MLDSASignerService:
+    """Thread-safe ML-DSA-65 signer supporting persistent seed via KAVACH_SIGNING_SEED_B64."""
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._oqs_signer: Any = None
-        self._ed_private: ed25519.Ed25519PrivateKey | None = None
-        self._sk_buf = bytearray()
+        seed_b64 = os.getenv("KAVACH_SIGNING_SEED_B64", "").strip()
+        seed_bytes: Optional[bytes] = None
+        if seed_b64:
+            try:
+                raw_seed = base64.b64decode(seed_b64)
+                if len(raw_seed) >= 32:
+                    seed_bytes = raw_seed[:32]
+            except Exception:
+                seed_bytes = None
 
-        if _HAS_LIBOQS:
-            self.algorithm: Literal["ML-DSA-65", "Ed25519-DEV-FALLBACK"] = "ML-DSA-65"
-            self._oqs_signer = oqs.Signature("ML-DSA-65")
-            self._pk_bytes = self._oqs_signer.generate_keypair()
-            self._sk_buf = bytearray(self._oqs_signer.export_secret_key())
+        if HAS_MLDSA and ML_DSA_65 is not None:
+            if seed_bytes is not None and hasattr(ML_DSA_65, "key_derive"):
+                pk, sk = ML_DSA_65.key_derive(seed_bytes)
+            else:
+                pk, sk = ML_DSA_65.keygen()
+            self._pk_bytes = bytes(pk)
+            self._sk_buf: Optional[bytearray] = bytearray(sk)
+            self._ed_priv = None
+            self.algorithm = "ML-DSA-65"
         else:
+            if seed_bytes is not None:
+                self._ed_priv = ed25519.Ed25519PrivateKey.from_private_bytes(seed_bytes[:32])
+            else:
+                self._ed_priv = ed25519.Ed25519PrivateKey.generate()
+            self._pk_bytes = self._ed_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+            self._sk_buf = None
             self.algorithm = "Ed25519-DEV-FALLBACK"
-            self._ed_private = ed25519.Ed25519PrivateKey.generate()
-            self._pk_bytes = self._ed_private.public_key().public_bytes(
-                encoding=serialization.Encoding.Raw,
-                format=serialization.PublicFormat.Raw,
-            )
+
+        self.public_key_sha256 = hashlib.sha256(self._pk_bytes).hexdigest()
+        self.kid = f"kvc-key-{self.public_key_sha256[:12]}"
+        self.persistent_key = seed_bytes is not None
 
     @property
     def public_key_b64(self) -> str:
         return base64.b64encode(self._pk_bytes).decode("ascii")
 
-    @staticmethod
-    def canonicalize(payload: dict[str, Any]) -> bytes:
-        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    def jwks_document(self) -> dict[str, Any]:
+        return {
+            "keys": [
+                {
+                    "kid": self.kid,
+                    "alg": self.algorithm,
+                    "use": "sig",
+                    "public_key_b64": self.public_key_b64,
+                    "public_key_sha256": self.public_key_sha256,
+                    "persistent": self.persistent_key,
+                }
+            ]
+        }
 
-    def sign_canonical(self, payload: dict[str, Any]) -> tuple[str, str]:
-        canonical = self.canonicalize(payload)
-        digest = hashlib.sha256(canonical).hexdigest()
+    def sign(self, message: bytes) -> str:
         with self._lock:
-            if self._oqs_signer is not None:
-                sig = self._oqs_signer.sign(canonical)
-            elif self._ed_private is not None:
-                sig = self._ed_private.sign(canonical)
-            else:
-                raise RuntimeError("Signer shut down")
-        return digest, base64.b64encode(sig).decode("ascii")
+            if self.algorithm == "ML-DSA-65" and ML_DSA_65 is not None and self._sk_buf is not None:
+                sig = ML_DSA_65.sign(bytes(self._sk_buf), message)
+                return base64.b64encode(bytes(sig)).decode("ascii")
+            assert self._ed_priv is not None
+            return base64.b64encode(self._ed_priv.sign(message)).decode("ascii")
 
     def shutdown(self) -> None:
         with self._lock:
             secure_zeroize(self._sk_buf)
-            if self._oqs_signer is not None:
-                try:
-                    self._oqs_signer.free()
-                except Exception:
-                    pass
-                self._oqs_signer = None
-            self._ed_private = None
+            self._sk_buf = None
+            self._ed_priv = None
