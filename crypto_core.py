@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, x25519
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
@@ -54,6 +54,8 @@ class EphemeralKEMState:
     session_id: str
     x25519_private: x25519.X25519PrivateKey
     x25519_public_bytes: bytes
+    p256_private: ec.EllipticCurvePrivateKey
+    p256_public_spki_bytes: bytes
     mlkem_public_bytes: bytes
     mlkem_secret_buf: bytearray
     pqc_mode: str
@@ -75,6 +77,12 @@ def create_ephemeral_kem_state(session_id: str) -> EphemeralKEMState:
         encoding=serialization.Encoding.Raw,
         format=serialization.PublicFormat.Raw,
     )
+    p256_priv = ec.generate_private_key(ec.SECP256R1())
+    p256_pub_spki = p256_priv.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+
     if _HAS_LIBOQS:
         kem = oqs.KeyEncapsulation("ML-KEM-768")
         mlkem_pub = kem.generate_keypair()
@@ -82,26 +90,32 @@ def create_ephemeral_kem_state(session_id: str) -> EphemeralKEMState:
             session_id=session_id,
             x25519_private=x_priv,
             x25519_public_bytes=x_pub,
+            p256_private=p256_priv,
+            p256_public_spki_bytes=p256_pub_spki,
             mlkem_public_bytes=mlkem_pub,
             mlkem_secret_buf=bytearray(kem.export_secret_key()),
             pqc_mode="X25519+ML-KEM-768",
             _oqs_kem=kem,
         )
+
     if not ALLOW_DEV_FALLBACK:
         raise RuntimeError("liboqs-python required when KAVACH_ALLOW_DEV_FALLBACK=false")
+
     dev_seed = hashlib.sha256(f"kavach-dev-mlkem-{session_id}".encode()).digest()
     return EphemeralKEMState(
         session_id=session_id,
         x25519_private=x_priv,
         x25519_public_bytes=x_pub,
+        p256_private=p256_priv,
+        p256_public_spki_bytes=p256_pub_spki,
         mlkem_public_bytes=hashlib.shake_256(dev_seed + b"pk").digest(1184),
         mlkem_secret_buf=bytearray(dev_seed),
         pqc_mode="X25519+DEV-SIM-MLKEM768",
     )
 
 
-def derive_session_keys(shared_x: bytes, shared_pq: bytes, session_id: str) -> tuple[bytearray, bytearray]:
-    ikm = bytearray(shared_x + shared_pq)
+def derive_session_keys(ikm_bytes: bytes, session_id: str) -> tuple[bytearray, bytearray]:
+    ikm = bytearray(ikm_bytes)
     salt = hashlib.sha256(session_id.encode("utf-8")).digest()
     try:
         k_enc = bytearray(
@@ -121,7 +135,7 @@ def verify_replay_window(timestamp_utc: str, max_skew: int = REPLAY_WINDOW_SECON
         raise ValueError("Timezone offset required in timestamp_utc")
     delta = abs((datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds())
     if delta > max_skew:
-        raise ValueError(f"Replay window violation: skew {delta:.1f}s exceeds ±{max_skew}s")
+        raise ValueError(f"Request timestamp outside ±{max_skew}s window")
 
 
 def build_aad(session_id: str, timestamp_utc: str) -> bytes:
@@ -130,26 +144,41 @@ def build_aad(session_id: str, timestamp_utc: str) -> bytes:
 
 def decapsulate_and_decrypt(
     kem_state: EphemeralKEMState,
-    eph_pk_x25519_b64: str,
-    ct_mlkem768_b64: str,
+    eph_pk_x25519_b64: Optional[str],
+    eph_pk_p256_spki_b64: Optional[str],
+    ct_mlkem768_b64: Optional[str],
     nonce_b64: str,
     ciphertext_b64: str,
     timestamp_utc: str,
 ) -> tuple[dict[str, Any], str]:
     verify_replay_window(timestamp_utc)
-    client_pub_bytes = base64.b64decode(eph_pk_x25519_b64)
-    if len(client_pub_bytes) != 32:
-        raise ValueError("eph_pk_x25519_b64 must decode to 32 bytes")
-    shared_x = kem_state.x25519_private.exchange(
-        x25519.X25519PublicKey.from_public_bytes(client_pub_bytes)
-    )
-    ct_mlkem = base64.b64decode(ct_mlkem768_b64)
-    shared_pq = (
-        kem_state._oqs_kem.decap_secret(ct_mlkem)
-        if kem_state._oqs_kem is not None
-        else hashlib.sha256(ct_mlkem).digest()
-    )
-    k_enc, k_auth = derive_session_keys(shared_x, shared_pq, kem_state.session_id)
+
+    if eph_pk_p256_spki_b64:
+        # Native browser WebCrypto ECDH P-256 + HKDF-SHA256 + AES-256-GCM
+        client_pub = serialization.load_der_public_key(base64.b64decode(eph_pk_p256_spki_b64))
+        if not isinstance(client_pub, ec.EllipticCurvePublicKey):
+            raise ValueError("Invalid P-256 public key")
+        shared_secret = kem_state.p256_private.exchange(ec.ECDH(), client_pub)
+        ikm_bytes = shared_secret
+    elif eph_pk_x25519_b64 and ct_mlkem768_b64:
+        # Hybrid X25519 + ML-KEM-768
+        client_pub_bytes = base64.b64decode(eph_pk_x25519_b64)
+        if len(client_pub_bytes) != 32:
+            raise ValueError("eph_pk_x25519_b64 must decode to 32 bytes")
+        shared_x = kem_state.x25519_private.exchange(
+            x25519.X25519PublicKey.from_public_bytes(client_pub_bytes)
+        )
+        ct_mlkem = base64.b64decode(ct_mlkem768_b64)
+        shared_pq = (
+            kem_state._oqs_kem.decap_secret(ct_mlkem)
+            if kem_state._oqs_kem is not None
+            else hashlib.sha256(ct_mlkem).digest()
+        )
+        ikm_bytes = shared_x + shared_pq
+    else:
+        raise ValueError("Missing ephemeral client public key")
+
+    k_enc, k_auth = derive_session_keys(ikm_bytes, kem_state.session_id)
     try:
         aad = build_aad(kem_state.session_id, timestamp_utc)
         plaintext_buf = bytearray(

@@ -4,7 +4,7 @@ import asyncio
 import base64
 import os
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +35,7 @@ CORS_ORIGINS = [
 class HandshakeResponse(BaseModel):
     session_id: str
     server_pk_x25519_b64: str
+    server_pk_p256_spki_b64: str
     server_pk_mlkem768_b64: str
     pqc_mode: str
     signing_alg: str
@@ -45,8 +46,9 @@ class HandshakeResponse(BaseModel):
 
 class ScanInitiateRequest(BaseModel):
     session_id: str = Field(..., min_length=16, max_length=128)
-    eph_pk_x25519_b64: str
-    ct_mlkem768_b64: str
+    eph_pk_x25519_b64: Optional[str] = None
+    eph_pk_p256_spki_b64: Optional[str] = None
+    ct_mlkem768_b64: Optional[str] = None
     nonce_b64: str
     ciphertext_b64: str
     timestamp_utc: str
@@ -63,7 +65,7 @@ async def lifespan(_app: FastAPI):
     signer_service.shutdown()
 
 
-app = FastAPI(title="KavachAI v1 — Live OSINT & Post-Quantum Identity Shield API", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="KavachAI v1.2 — Live Social & Web Identity Shield API", version="1.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -109,7 +111,7 @@ async def health() -> dict[str, str]:
     return {
         "status": "ok",
         "storage": "volatile-ram-only",
-        "osint_mode": "live-http-handle-sweep",
+        "osint_mode": "live-16-platform-and-web-search",
         "signing_alg": signer_service.algorithm,
     }
 
@@ -121,6 +123,7 @@ async def handshake() -> HandshakeResponse:
     return HandshakeResponse(
         session_id=rec.session_id,
         server_pk_x25519_b64=base64.b64encode(rec.kem_state.x25519_public_bytes).decode("ascii"),
+        server_pk_p256_spki_b64=base64.b64encode(rec.kem_state.p256_public_spki_bytes).decode("ascii"),
         server_pk_mlkem768_b64=base64.b64encode(rec.kem_state.mlkem_public_bytes).decode("ascii"),
         pqc_mode=rec.kem_state.pqc_mode,
         signing_alg=signer_service.algorithm,
@@ -134,15 +137,16 @@ async def handshake() -> HandshakeResponse:
 async def initiate_scan(req: ScanInitiateRequest) -> dict[str, str]:
     rec = vault.get_for_initiate(req.session_id)
     if rec is None or rec.kem_state is None:
-        raise HTTPException(status_code=404, detail="Handshake session not found or expired")
+        raise HTTPException(status_code=404, detail="Session expired. Please start a fresh scan.")
     try:
         decrypted, k_auth = decapsulate_and_decrypt(
-            rec.kem_state,
-            req.eph_pk_x25519_b64,
-            req.ct_mlkem768_b64,
-            req.nonce_b64,
-            req.ciphertext_b64,
-            req.timestamp_utc,
+            kem_state=rec.kem_state,
+            eph_pk_x25519_b64=req.eph_pk_x25519_b64,
+            eph_pk_p256_spki_b64=req.eph_pk_p256_spki_b64,
+            ct_mlkem768_b64=req.ct_mlkem768_b64,
+            nonce_b64=req.nonce_b64,
+            ciphertext_b64=req.ciphertext_b64,
+            timestamp_utc=req.timestamp_utc,
         )
         payload = (
             DecryptedScanPayload.model_validate(decrypted)
@@ -150,14 +154,14 @@ async def initiate_scan(req: ScanInitiateRequest) -> dict[str, str]:
             else DecryptedScanPayload.parse_obj(decrypted)
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Crypto/payload error: {exc}") from exc
+        raise HTTPException(status_code=400, detail=f"Secure envelope error: {exc}") from exc
     finally:
         if rec.kem_state is not None:
             rec.kem_state.wipe()
             rec.kem_state = None
 
     if not payload.liveness_challenge_passed:
-        raise HTTPException(status_code=403, detail="Liveness check required")
+        raise HTTPException(status_code=403, detail="Liveness verification is required")
 
     rec.k_auth_token = k_auth
     rec.status = "QUEUED"
@@ -175,6 +179,7 @@ async def scan_status(rec: VolatileSessionRecord = Depends(require_session)) -> 
         "overall_progress": rec.overall_progress,
         "liveness_wiped_ms": rec.liveness_wiped_ms,
         "reference_photo_wiped": rec.reference_photo_wiped,
+        "platforms_checked": rec.platforms_checked,
         "agents": [a.model_dump() if hasattr(a, "model_dump") else a.dict() for a in rec.agents],
         "findings_count": len(active),
         "high_risk_count": len(high),
